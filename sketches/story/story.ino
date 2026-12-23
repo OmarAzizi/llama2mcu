@@ -223,6 +223,19 @@ void setup() {
   }
   llama_init(kv);
 
+#ifdef MODEL_SPARE_COUNT // weights outside the sketch: make sure they are the right ones
+  static const uint32_t spare[MODEL_SPARE_COUNT][3] = {MODEL_SPARE_TABLE};
+  for (int i = 0; i < MODEL_SPARE_COUNT; i++) {
+    const uint32_t *word = (const uint32_t *)spare[i][0];
+    uint32_t sum = 0;
+    for (uint32_t j = 0; j < spare[i][1]; j++) sum += word[j];
+    while (sum != spare[i][2]) {
+      Serial.println("the model is not in the spare flash: run make flash-weights");
+      scrollText("NO WEIGHTS");
+    }
+  }
+#endif
+
   // seed from the hardware random number generator
   const struct device *trng = DEVICE_DT_GET(DT_CHOSEN(zephyr_entropy));
   if (!device_is_ready(trng) || entropy_get_entropy(trng, (uint8_t *)&rng, sizeof rng) != 0) {

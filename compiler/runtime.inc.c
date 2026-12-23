@@ -6,7 +6,18 @@
 enum { DIM = MODEL_DIM, HEADS = MODEL_N_HEADS, KV_DIM = MODEL_KV_DIM, HEAD = MODEL_HEAD_SIZE,
        KV_MUL = MODEL_N_HEADS / MODEL_N_KV_HEADS };
 
-static float *key_cache, *value_cache; /* [layers][LLAMA_CTX][KV_DIM] */
+#if MODEL_KV_FP16
+#if defined(__ARM_FP16_FORMAT_IEEE)
+typedef __fp16 half_t;
+#else
+typedef _Float16 half_t;
+#endif
+typedef half_t __attribute__((may_alias)) kv_t;
+#else
+typedef float kv_t;
+#endif
+
+static kv_t *key_cache, *value_cache; /* [layers][LLAMA_CTX][KV_DIM] */
 static float att[LLAMA_CTX];
 
 #if LLAMA_PROFILE /* cycle counter, board only */
@@ -22,7 +33,7 @@ uint32_t llama_prof[4]; /* matmul, attention scores, softmax, attention output *
 #endif
 
 void llama_init(void *kv) {
-    key_cache = (float *)kv;
+    key_cache = (kv_t *)kv;
     value_cache = key_cache + (size_t)MODEL_N_LAYERS * LLAMA_CTX * KV_DIM;
 #if LLAMA_PROFILE
     *(volatile uint32_t *)0xE000EDFC |= 1u << 24; /* DEMCR.TRCENA */
@@ -81,17 +92,47 @@ static void rope(float *v, int n, const float *c, const float *s) {
     }
 }
 
+#if MODEL_KV_FP16
+static void kv_narrow(kv_t *row, const float *v, int n) {
+    for (int i = 0; i < n; i++) row[i] = (half_t)v[i];
+}
+
+/* two neighbouring cache entries as floats; heads and rows have even sizes */
+#if defined(__ARM_FP16_FORMAT_IEEE)
+typedef float __attribute__((may_alias)) pair_t;
+#endif
+static inline void kv_pair(const kv_t *p, float *a, float *b) {
+#if defined(__ARM_FP16_FORMAT_IEEE)
+    const float w = *(const pair_t *)p; /* one load for both halves */
+    __asm__("vcvtb.f32.f16 %0, %1" : "=t"(*a) : "t"(w));
+    __asm__("vcvtt.f32.f16 %0, %1" : "=t"(*b) : "t"(w));
+#else
+    *a = (float)p[0];
+    *b = (float)p[1];
+#endif
+}
+#endif
+
 /* KV_MUL query heads share each key/value head */
-static void attention(float *out, const float *q, const float *keys, const float *values, int pos) {
+static void attention(float *out, const float *q, const kv_t *keys, const kv_t *values, int pos) {
     const float att_div = sqrtf((float)HEAD);
     PROF_START();
     for (int h = 0; h < HEADS; h++) {
         const float *qh = q + h * HEAD;
         const int off = (h / KV_MUL) * HEAD;
-        const float *kt = keys + off;
+        const kv_t *kt = keys + off;
         for (int t = 0; t <= pos; t++, kt += KV_DIM) {
             float score = 0.0f;
+#if MODEL_KV_FP16
+            for (int i = 0; i < HEAD; i += 2) {
+                float k0, k1;
+                kv_pair(kt + i, &k0, &k1);
+                score += qh[i] * k0;
+                score += qh[i + 1] * k1;
+            }
+#else
             for (int i = 0; i < HEAD; i++) score += qh[i] * kt[i];
+#endif
             att[t] = score / att_div;
         }
         PROF(1);
@@ -99,10 +140,19 @@ static void attention(float *out, const float *q, const float *keys, const float
         PROF(2);
         float *o = out + h * HEAD;
         memset(o, 0, HEAD * sizeof(float));
-        const float *vt = values + off;
+        const kv_t *vt = values + off;
         for (int t = 0; t <= pos; t++, vt += KV_DIM) {
             float a = att[t];
+#if MODEL_KV_FP16
+            for (int i = 0; i < HEAD; i += 2) {
+                float v0, v1;
+                kv_pair(vt + i, &v0, &v1);
+                o[i] += a * v0;
+                o[i + 1] += a * v1;
+            }
+#else
             for (int i = 0; i < HEAD; i++) o[i] += a * vt[i];
+#endif
         }
         PROF(3);
     }

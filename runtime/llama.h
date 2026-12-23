@@ -12,7 +12,12 @@
 #error "LLAMA_CTX is larger than the model's RoPE table"
 #endif
 
-#define LLAMA_KV_BYTES (2u * MODEL_N_LAYERS * LLAMA_CTX * MODEL_KV_DIM * sizeof(float))
+#if MODEL_KV_FP16
+#define LLAMA_KV_ITEM 2u // half-precision cache (compiler option)
+#else
+#define LLAMA_KV_ITEM sizeof(float)
+#endif
+#define LLAMA_KV_BYTES (2u * MODEL_N_LAYERS * LLAMA_CTX * MODEL_KV_DIM * LLAMA_KV_ITEM)
 
 #ifdef __cplusplus
 extern "C" {

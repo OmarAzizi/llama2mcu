@@ -3,7 +3,10 @@ build/
 __pycache__/
 
 # downloaded; the README says where each comes from
-models/
+# (the 1.1M model made for this project is the exception and is part of the repository)
+models/*
+!models/stories1M.bin
+!models/tok2048.bin
 third_party/
 
 # local only: environments, backups, firmware builds, raw logs, reference outputs, work in progress
@@ -30,7 +33,6 @@ tools/figures.py
 tools/plot_position.py
 tools/gen_blob.py
 tools/gen_spare.py
-tools/flash_blob.sh
 tools/export_step.py
 tools/tflm_pack.py
 tools/tflm_host.cc

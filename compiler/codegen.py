@@ -5,6 +5,7 @@ import os
 import numpy as np
 
 from .frontend import BANNER, f32_literals, write_array
+from .passes import SPARE_REGIONS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -62,7 +63,7 @@ def emit_kernel(cols, kernel):
     return "\n".join(c)
 
 
-def emit_forward(g):
+def emit_forward(g, kv):
     L, c, scale_of = g.cfg["n_layers"], [], {}
     c.append("float *llama_forward(int token, int pos) {")
     if g.cfg["has_rope_tables"]:
@@ -72,7 +73,8 @@ def emit_forward(g):
         c.append("    for (int i = 0; i < HEAD / 2; i++) { float angle = (float)pos * w_rope_freq[i]; "
                  "rc[i] = cosf(angle); rs[i] = sinf(angle); }")
     for l in range(L):
-        c.append(f"    float *krow{l} = key_cache + ((size_t){l} * LLAMA_CTX + pos) * KV_DIM, "
+        ctype = "float" if kv == "f32" else "kv_t"
+        c.append(f"    {ctype} *krow{l} = key_cache + ((size_t){l} * LLAMA_CTX + pos) * KV_DIM, "
                  f"*vrow{l} = value_cache + ((size_t){l} * LLAMA_CTX + pos) * KV_DIM;")
     c.append("    PROF_START();")
     for op in g.ops:
@@ -109,7 +111,9 @@ def emit_forward(g):
         elif k == "kv_store":
             l = op.attrs["layer"]
             for v, row in zip(op.ins, (f"krow{l}", f"vrow{l}")):
-                if v.buffer != row:
+                if kv == "fp16":
+                    c.append(f"    kv_narrow({row}, {v.buffer}, {v.n});")
+                elif v.buffer != row:
                     c.append(f"    memcpy({row}, {v.buffer}, {v.n} * sizeof(float));")
         elif k == "attention":
             l = op.attrs["layer"]
@@ -132,11 +136,60 @@ def emit_forward(g):
     return "\n".join(c) + "\n"
 
 
+def write_spare(tensors, out_dir):
+    """One binary per spare-flash region in use, plus spare.txt ("file address ...")
+    for flashing. Returns [(path, address, bytes, sum of the 32-bit words)]."""
+    blobs = []
+    for r, (start, _) in enumerate(SPARE_REGIONS):
+        data = bytearray()
+        for x in sorted((x for x in tensors if x.spare and x.spare[0] == r), key=lambda x: x.spare[1]):
+            assert len(data) == x.spare[1]
+            data += x.q.tobytes() + x.scale.astype("<f4").tobytes()
+        if not data:
+            continue
+        # the loader plays a boot animation from 0x080D0000 if the word there is 0xBA
+        at = 0x080D0000 - start
+        assert not (0 <= at < len(data) and data[at:at + 4] == bytes((0xBA, 0, 0, 0)))
+        path = os.path.abspath(os.path.join(out_dir, f"spare{r}.bin"))
+        with open(path, "wb") as f:
+            f.write(data)
+        total = int(np.frombuffer(bytes(data), "<u4").sum(dtype=np.uint64)) & 0xFFFFFFFF
+        blobs.append((path, start, len(data), total))
+    with open(os.path.join(out_dir, "spare.txt"), "w") as f:
+        f.write(" ".join(f"{path} 0x{start:08X}" for path, start, _, _ in blobs) + "\n")
+    return blobs
+
+
+# The laptop has no flash at those addresses, so it maps the files there instead.
+MAP_SPARE = """#if !defined(__arm__)
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
+__attribute__((constructor)) static void map_spare_flash(void) {
+    static const struct { const char *file; uintptr_t addr; size_t size; } blob[] = {
+%s    };
+    for (unsigned i = 0; i < sizeof blob / sizeof blob[0]; i++) {
+        int fd = open(blob[i].file, O_RDONLY);
+        if (fd < 0 || mmap((void *)blob[i].addr, blob[i].size, PROT_READ, MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+                           fd, 0) != (void *)blob[i].addr) {
+            perror(blob[i].file);
+            exit(2);
+        }
+        close(fd);
+    }
+}
+#endif
+"""
+
+
 def emit(g, t, plan, out_dir, report, family):
     cfg = g.cfg
     tensors = list(g.tensors.values())
     os.makedirs(out_dir, exist_ok=True)
     notes = "".join(f"//   {line}\n" for line in report)
+    blobs = write_spare(tensors, out_dir) if any(x.spare for x in tensors) else []
 
     with open(os.path.join(out_dir, "weights.h"), "w") as f:
         f.write(BANNER + "#pragma once\n#include <stdint.h>\n\n")
@@ -147,11 +200,18 @@ def emit(g, t, plan, out_dir, report, family):
             f.write(f"#define MODEL_{macro} {cfg[key]}\n")
         f.write(f"#define MODEL_ROPE_LEN {plan['ctx'] if cfg['has_rope_tables'] else cfg['seq_len']}\n")
         f.write(f"#define MODEL_RMS_EPS {cfg['rms_eps']!r}f\n#define MODEL_WEIGHT_Q8 1\n")
+        if plan["kv"] == "fp16":
+            f.write("#define MODEL_KV_FP16 1\n")
         f.write(f'#define MODEL_WEIGHT_FORMAT "q8/compiled-{family}"\n#define MODEL_COMPILED 1\n')
         f.write(f"#define MODEL_N_TENSORS {len(tensors)}\n\n")
         f.write("#ifdef __cplusplus\nextern \"C\" {\n#endif\n")
         for x in tensors:
-            f.write(f"extern const int8_t w_{x.cname}[{x.q.size}];\nextern const float s_{x.cname}[{x.rows}];\n")
+            if x.spare:
+                at = SPARE_REGIONS[x.spare[0]][0] + x.spare[1]
+                f.write(f"#define w_{x.cname} ((const int8_t *)0x{at:08X}u)\n"
+                        f"#define s_{x.cname} ((const float *)0x{at + x.q.size:08X}u)\n")
+            else:
+                f.write(f"extern const int8_t w_{x.cname}[{x.q.size}];\nextern const float s_{x.cname}[{x.rows}];\n")
         for name in ("rms_att", "rms_ffn", "rms_final"):
             f.write(f"extern const float w_{name}[{t[name].size}];\n")
         if cfg["has_rope_tables"]:
@@ -160,13 +220,21 @@ def emit(g, t, plan, out_dir, report, family):
         else:
             f.write(f"extern const float w_rope_freq[{cfg['head_size'] // 2}];\n")
         f.write("extern const char *const model_tensor_names[MODEL_N_TENSORS];\n")
+        if blobs:  # what the sketch expects to find there: address, words, sum of the words
+            f.write(f"#define MODEL_SPARE_COUNT {len(blobs)}\n#define MODEL_SPARE_TABLE "
+                    + ", ".join(f"{{0x{a:08X}u, {n // 4}u, 0x{s:08X}u}}" for _, a, n, s in blobs) + "\n")
         f.write("#ifdef __cplusplus\n}\n#endif\n")
 
     with open(os.path.join(out_dir, "weights.c"), "w") as f:
-        f.write(BANNER + '#include "weights.h"\n\n')
+        f.write(BANNER + ("#define _GNU_SOURCE\n" if blobs else "") + '#include "weights.h"\n\n')
+        if blobs:
+            rows = "".join(f'        {{"{path}", 0x{a:08X}u, {n}u}},\n' for path, a, n, _ in blobs)
+            f.write(MAP_SPARE % rows + "\n")
         f.write("#define IN_FLASH __attribute__((aligned(4)))\n"
                 "#define IN_RAM __attribute__((aligned(4), section(\".data.weights\")))\n\n")
         for x in tensors:
+            if x.spare:
+                continue
             f.write("IN_RAM\n" if x.in_ram else "IN_FLASH\n")
             write_array(f, "int8_t", f"w_{x.cname}", [str(v) for v in x.q.ravel()], 32)
             write_array(f, "float", f"s_{x.cname}", f32_literals(x.scale))
@@ -204,4 +272,4 @@ def emit(g, t, plan, out_dir, report, family):
         if family == "cmsis":
             f.write(f"static int16_t T16[{max_rows}];\n")
         f.write("\n")
-        f.write(emit_forward(g))
+        f.write(emit_forward(g, plan["kv"]))

@@ -24,7 +24,9 @@ def main():
     ap.add_argument("--no-cse", action="store_true", help="keep repeated quantization")
     ap.add_argument("--generic-kernel", action="store_true",
                     help="smlad: one kernel for all matrix widths, instead of one per width")
+    ap.add_argument("--kv", choices=("f32", "fp16"), default="f32", help="number format of the KV cache")
     ap.add_argument("--ram-weights-kb", type=float, default=0, help="KB of weights to copy to RAM")
+    ap.add_argument("--spare", action="store_true", help="put weights that do not stay in RAM into spare flash")
     ap.add_argument("--dump-ir", action="store_true")
     a = ap.parse_args()
 
@@ -50,14 +52,20 @@ def main():
         shifts = collections.Counter(op.attrs["shift"] for op in g.ops if op.kind == "qmatvec")
         report.append("cmsis right shifts (bits: matrices): " + ", ".join(f"{k}: {v}" for k, v in sorted(shifts.items())))
     placed = passes.place_weights(g, int(a.ram_weights_kb * 1024))
-    plan = passes.plan_memory(g)
+    spare = passes.place_spare(g) if a.spare else []
+    plan = passes.plan_memory(g, a.kv)
     plan["ctx"] = a.ctx
-    kv = 2 * cfg["n_layers"] * a.ctx * cfg["kv_dim"] * 4
+    kv = 2 * cfg["n_layers"] * a.ctx * cfg["kv_dim"] * (4 if a.kv == "f32" else 2)
     flash = sum(x.flash_bytes() for x in g.tensors.values())
     report.append(f"RAM plan: {plan['f32_floats']} floats + {plan['q16_ints']} int16 = {plan['bytes']} bytes "
-                  f"of buffers; KV cache {kv} bytes (float32, context {a.ctx}); weights in RAM {placed} bytes")
+                  f"of buffers; KV cache {kv} bytes ({'float32' if a.kv == 'f32' else 'float16'}, context {a.ctx}); "
+                  f"weights in RAM {placed} bytes")
     report.append(f"flash: {flash} bytes of weights and scales, "
                   f"{sum(x.q.size for x in g.tensors.values())} parameters in matrices")
+    if a.spare:
+        left = sum(x.flash_bytes() for x in g.tensors.values() if not x.spare and not x.in_ram)
+        report.append(f"spare flash: {sum(spare)} bytes ({', '.join(str(n) for n in spare)} per region); "
+                      f"{left} bytes of weights stay in the sketch next to those copied to RAM")
     if a.dump_ir:
         print(g.dump())
     codegen.emit(g, t, plan, a.out, report, a.kernel)

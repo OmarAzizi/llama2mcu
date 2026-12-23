@@ -27,6 +27,7 @@ class Tensor:
     q: np.ndarray = None       # int8 [rows, cols]
     scale: np.ndarray = None   # float32 [rows]
     in_ram: bool = False
+    spare: tuple = None        # (region, offset) when the weights live in spare flash
 
     @property
     def rows(self):

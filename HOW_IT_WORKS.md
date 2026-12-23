@@ -84,6 +84,10 @@ real numbers for stories260K.
    For stories260K that is 25 of the 36 tables (235 KB). The other 11, all small,
    are read from flash. This makes the model about 10% faster.
 
+   A larger model may not fit in the program's flash at all. With `--spare` the
+   compiler puts the tables that are not in RAM into flash that Arduino leaves
+   unused, as the [1.1M model](MODEL_1M.md) does.
+
    <img src="assets/img/place-weights.svg" width="720" alt="The 25 biggest tables, 235 KB, are copied from flash to RAM when the board starts; 11 small tables, 25 KB, stay in flash. Measured on the board on stories260K: 75.1 tokens per second with all tables read from flash, 82.6 with the biggest ones in RAM.">
 
 7. **Plan memory.** Each operation writes its result somewhere in RAM, and
@@ -133,3 +137,8 @@ program it generates:
 
 The cache is the largest user of RAM: 328 KB for stories260K with room for 256
 tokens. Attention reads more of it as a story grows, so tokens come more slowly.
+
+With `--kv fp16` the cache is stored in half precision, 164 KB. Each key and value
+is then computed first and converted as it is stored, and attention converts
+them back as it reads. On stories260K and TinyStories-656K the output is the
+same. The [1.1M model](MODEL_1M.md) needs this to fit.

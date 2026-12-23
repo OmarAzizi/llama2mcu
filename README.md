@@ -3,17 +3,17 @@
 A compiler for small language models on a microcontroller. It reads a model of
 the Llama architecture and generates the code that runs it on a Cortex-M33. The
 target is the STM32U585 on an Arduino UNO Q: 2 MB of flash, 786 KB of RAM, no
-external memory.
+external memory. The largest model run so far has 1.1 million parameters.
 
 ```
 model file  ->  compiler  ->  generated code and weights  ->  firmware
 ```
 
 The demo firmware writes children's stories on the board's LED matrix. Its
-output over Serial:
+output over Serial, from the 1.1 million parameter model we trained:
 
 ```
-[62 tokens, 118.10 tok/s] ONE DAY, A BOY NAMED TIM WENT FOR A WALK IN THE PARK. HE HAD MANY THINGS, BUT IT WAS A GIFTED SPOT. TIM FELT BAD FOR BEING NAUGHTY.
+[85 tokens, 31.60 tok/s] ONCE UPON A TIME, THERE WAS A LITTLE GIRL NAMED LILY. SHE HAD A YELLOW BOW IN HER HAIR AND BIG. ONE DAY, LILY WENT OUTSIDE TO PLAY IN THE GARDEN. SHE SAW A LITTLE BIRDIE SITTING ON A TREE BRANCH AND WANTED TO PLAY WITH IT.  LILY SAID, "HELLO LITTLE BIRDIE, DO YOU WANT TO PLAY WITH ME? I WANT TO KEEP MY BOW AND TWIG."
 ```
 
 ## Benchmarks
@@ -39,7 +39,10 @@ The fifth is a complete outside runtime:
 - **TensorFlow Lite Micro:** Google's runtime for microcontrollers, with Arm's
   CMSIS-NN kernels, running the same model exported as a TensorFlow Lite graph.
 
-<img src="assets/img/speed-chart.svg" width="840" alt="Bar chart of tokens per second on the STM32U585. stories260K: TensorFlow Lite Micro 13.2, plain loop 46.1, Arm CMSIS-NN 64.4, our hand-written engine 75.5, llama2mcu 82.6. TinyStories-656K: TensorFlow Lite Micro does not fit in flash, plain loop 23.3, Arm CMSIS-NN 44.1, llama2mcu 63.0.">
+The 1.1M model uses a float16 KV cache, which the hand-written engine does not
+support; the other two models use float32.
+
+<img src="assets/img/speed-three-models.svg" width="840" alt="Bar chart of tokens per second on the STM32U585. stories260K: TensorFlow Lite Micro 13.2, plain loop 46.1, Arm CMSIS-NN 64.4, our hand-written engine 75.5, llama2mcu 82.6. TinyStories-656K: TensorFlow Lite Micro does not fit in flash, plain loop 23.3, Arm CMSIS-NN 44.1, llama2mcu 63.0. Our 1.1M model: TensorFlow Lite Micro not tried, plain loop 12.7, Arm CMSIS-NN 22.7, llama2mcu 31.0.">
 
 **stories260K** (dim 64, 5 layers, 8 heads, vocabulary 512), 657 tokens:
 
@@ -60,14 +63,44 @@ The fifth is a complete outside runtime:
 | Arm CMSIS-NN (third party) | 44.1 | 1.89x |
 | **llama2mcu (this compiler)** | **63.0** | **2.70x** |
 
-llama2mcu is 28% faster than Arm's CMSIS-NN kernel on stories260K and 43% faster
-on TinyStories-656K. It is 9% faster than our hand-written engine, and about six
-times faster than TensorFlow Lite Micro.
+**Our 1.1M model** (dim 112, 6 layers, 8 heads, vocabulary 2048), 520 tokens:
+
+| Engine | Tokens per second | Relative |
+|---|---|---|
+| TensorFlow Lite Micro (third party) | not tried | |
+| Plain loop (untuned) | 12.7 | 1.00x |
+| Arm CMSIS-NN (third party) | 22.7 | 1.79x |
+| **llama2mcu (this compiler)** | **31.0** | **2.44x** |
+
+llama2mcu is 28% faster than Arm's CMSIS-NN kernel on stories260K, 43% faster on
+TinyStories-656K and 36% faster on the 1.1M model. On stories260K it is also 9%
+faster than our hand-written engine and about six times faster than TensorFlow
+Lite Micro.
 
 **The TensorFlow Lite Micro row is not like-for-like.** Its fixed-shape graph
 attends over all 256 positions every time and uses int8 where the others use
 int16. Its output also goes wrong after a few tokens, because one operation
 rounds differently from desktop TensorFlow Lite.
+
+## A bigger model
+
+We trained a 1.1M parameter model of our own. To fit it, the compiler stores the
+KV cache in half precision and puts part of the weights in flash that Arduino
+leaves unused.
+
+| Model | Loss per character | Tokens per second |
+|---|---|---|
+| stories260K | 0.570 | 82.6 |
+| TinyStories-656K | 0.666 | 63.0 |
+| **1.1M, trained here** | **0.367** | **31.0** |
+
+The loss is on 300 stories the 1.1M model never trained on; lower is better.
+
+The model is included in [models/](models/). It was trained on
+[TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories), short
+stories written by GPT-3.5 and GPT-4.
+[MODEL_ARCHITECTURE.md](MODEL_ARCHITECTURE.md) describes its layers and sizes,
+and [MODEL_1M.md](MODEL_1M.md) how we got it onto the chip.
 
 ## How the compiler works
 
@@ -88,7 +121,8 @@ arduino-cli core install arduino:zephyr@1.1.0
 arduino-cli lib install ArduinoGraphics
 ```
 
-**1. Get the model** (stories260K, 1 MB):
+**1. Get a model.** The 1.1M model is already in `models/`. For stories260K
+(1 MB), which the next two steps use:
 
 ```sh
 mkdir -p models
@@ -144,6 +178,14 @@ make flash-bench ENGINE=gen MODEL=656K RAMKB=220
 ```
 
 Replace `flash-bench` with `check` to run any of these on the laptop instead.
+
+The 1.1M model, which comes with the repository:
+
+```sh
+make flash-demo ENGINE=gen MODEL=1M RAMKB=200    # stories on the LED matrix
+make ref ENGINE=gen MODEL=1M                     # once, before checking or benchmarking
+make flash-bench ENGINE=gen MODEL=1M
+```
 
 **5. Compile another model.** Any llama2.c checkpoint or Hugging Face Llama
 model that fits the chip:

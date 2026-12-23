@@ -6,6 +6,9 @@ from .ir import Op
 PURE = {"quantize"}
 INPLACE = {"rope", "add", "swiglu", "rmsnorm"}  # output may take over the buffer of input 0
 
+# Flash of the UNO Q's STM32U585 outside Arduino's loader and sketch slot
+SPARE_REGIONS = ((0x08042000, 0x08100000), (0x081C0000, 0x08200000))
+
 
 def quantize_tensor(t):
     """int8 weights with one float scale per row."""
@@ -56,9 +59,10 @@ def cse(g):
     return removed
 
 
-def plan_memory(g):
+def plan_memory(g, kv="f32"):
     """Assign a buffer to every value. Float and int16 values share two static
-    arenas by lifetime; keys and values go straight into the KV cache row."""
+    arenas by lifetime. Keys and values go straight into the KV cache row when the
+    cache is float32; a float16 cache is written by converting them."""
     last = {}
     for i, op in enumerate(g.ops):
         for v in op.ins:
@@ -68,7 +72,7 @@ def plan_memory(g):
             last[op.ins[0]] = len(g.ops)  # the caller reads the logits
 
     for op in g.ops:
-        if op.kind == "kv_store":
+        if op.kind == "kv_store" and kv == "f32":
             for v, which in zip(op.ins, ("k", "v")):
                 row = f"{which}row{op.attrs['layer']}"
                 while True:  # follow in-place producers back to the matvec
@@ -110,7 +114,7 @@ def plan_memory(g):
             kind, off, size = live.pop(v)
             arenas[kind]["free"].append((off, size))
     return {"f32_floats": arenas["f32"]["size"], "q16_ints": arenas["q16"]["size"],
-            "bytes": arenas["f32"]["size"] * 4 + arenas["q16"]["size"] * 2}
+            "bytes": arenas["f32"]["size"] * 4 + arenas["q16"]["size"] * 2, "kv": kv}
 
 
 def place_weights(g, ram_bytes):
@@ -121,6 +125,23 @@ def place_weights(g, ram_bytes):
         if used + t.q.size <= ram_bytes:
             t.in_ram = True
             used += t.q.size
+    return used
+
+
+def place_spare(g, regions=SPARE_REGIONS):
+    """Give weight tensors that are not copied to RAM a place in the spare flash,
+    largest first; what does not fit stays in the sketch. Returns the bytes used
+    in each region."""
+    used = [0] * len(regions)
+    for t in sorted(g.tensors.values(), key=lambda t: -t.q.size):
+        if t.in_ram:
+            continue
+        need = t.q.size + 4 * t.scale.size  # q.size is a multiple of 4
+        for r, (start, end) in enumerate(regions):
+            if used[r] + need <= end - start:
+                t.spare = (r, used[r])
+                used[r] += need
+                break
     return used
 
 
