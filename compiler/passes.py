@@ -1,0 +1,146 @@
+"""Passes over the graph. Each changes it in place."""
+import numpy as np
+
+from .ir import Op
+
+PURE = {"quantize"}
+INPLACE = {"rope", "add", "swiglu", "rmsnorm"}  # output may take over the buffer of input 0
+
+
+def quantize_tensor(t):
+    """int8 weights with one float scale per row."""
+    a = t.data.astype(np.float64)
+    peak = np.abs(a).max(axis=1, keepdims=True)
+    scale = np.where(peak > 0, peak / 127.0, 1.0).astype(np.float32)
+    t.q = np.clip(np.rint(a / scale), -127, 127).astype(np.int8)
+    t.scale = scale.ravel()
+
+
+def quantize(g):
+    """Lower each matvec to quantize (int16 activations) + qmatvec (int8 weights)."""
+    ops = []
+    for op in g.ops:
+        if op.kind == "embed" and op.attrs["table"].q is None:
+            quantize_tensor(op.attrs["table"])
+        if op.kind != "matvec":
+            ops.append(op)
+            continue
+        w = op.attrs["W"]
+        if w.q is None:
+            quantize_tensor(w)
+        xq = g.value("z", "q16", op.ins[0].n)
+        qz = Op("quantize", [op.ins[0]], [xq])
+        xq.producer = qz
+        mv = Op("qmatvec", [xq], op.outs, {"W": w})
+        op.outs[0].producer = mv
+        ops += [qz, mv]
+    g.ops = ops
+
+
+def cse(g):
+    """Remove repeated quantization of the same vector (q, k and v share an
+    input, as do w1 and w3). Returns the number of ops removed."""
+    seen, replace, ops = {}, {}, []
+    for op in g.ops:
+        op.ins = [replace.get(v, v) for v in op.ins]
+        if op.kind in PURE:
+            key = (op.kind, tuple(id(v) for v in op.ins))
+            if key in seen:
+                for mine, first in zip(op.outs, seen[key].outs):
+                    replace[mine] = first
+                continue
+            seen[key] = op
+        ops.append(op)
+    removed = len(g.ops) - len(ops)
+    g.ops = ops
+    return removed
+
+
+def plan_memory(g):
+    """Assign a buffer to every value. Float and int16 values share two static
+    arenas by lifetime; keys and values go straight into the KV cache row."""
+    last = {}
+    for i, op in enumerate(g.ops):
+        for v in op.ins:
+            last[v] = i
+    for op in g.ops:
+        if op.kind == "output":
+            last[op.ins[0]] = len(g.ops)  # the caller reads the logits
+
+    for op in g.ops:
+        if op.kind == "kv_store":
+            for v, which in zip(op.ins, ("k", "v")):
+                row = f"{which}row{op.attrs['layer']}"
+                while True:  # follow in-place producers back to the matvec
+                    v.buffer = row
+                    p = v.producer
+                    if p.kind in INPLACE and last.get(p.ins[0]) == g.ops.index(p):
+                        v = p.ins[0]
+                    else:
+                        break
+
+    arenas = {"f32": {"free": [], "size": 0, "name": "F"}, "q16": {"free": [], "size": 0, "name": "Q"}}
+
+    def alloc(kind, n):
+        a = arenas[kind]
+        n = (n + 3) & ~3  # kernels read four elements at a time
+        for i, (off, size) in enumerate(a["free"]):
+            if size == n:
+                a["free"].pop(i)
+                return off
+        off = a["size"]
+        a["size"] += n
+        return off
+
+    live = {}  # value -> (kind, offset, size)
+    for i, op in enumerate(g.ops):
+        for v in op.outs:
+            if v.buffer:
+                continue
+            src = op.ins[0] if op.kind in INPLACE else None
+            if (src in live and src.n == v.n and last.get(src) == i
+                    and not any(o is not src and o.buffer == src.buffer for o in op.ins)):
+                v.buffer = src.buffer
+                live[v] = live.pop(src)
+                continue
+            off = alloc(v.kind, v.n)
+            v.buffer = f"{arenas[v.kind]['name']} + {off}"
+            live[v] = (v.kind, off, (v.n + 3) & ~3)
+        for v in [v for v in live if last.get(v, i) <= i]:
+            kind, off, size = live.pop(v)
+            arenas[kind]["free"].append((off, size))
+    return {"f32_floats": arenas["f32"]["size"], "q16_ints": arenas["q16"]["size"],
+            "bytes": arenas["f32"]["size"] * 4 + arenas["q16"]["size"] * 2}
+
+
+def place_weights(g, ram_bytes):
+    """Mark the largest tensors that fit in ram_bytes for copying to RAM at boot;
+    RAM reads measured about 14% faster than flash. Returns the bytes placed."""
+    used = 0
+    for t in sorted(g.tensors.values(), key=lambda t: -t.q.size):
+        if used + t.q.size <= ram_bytes:
+            t.in_ram = True
+            used += t.q.size
+    return used
+
+
+def select_kernels(g, family, rows, unroll, calib=None, generic=False):
+    """Pick a kernel for each qmatvec: "plain" C, generated "smlad", or "cmsis"
+    (CMSIS-NN's arm_nn_vec_mat_mult_t_s16). CMSIS-NN returns int16, so each
+    matrix gets a right shift that keeps twice its largest calibrated
+    accumulator (calib: tensor name -> value) in range."""
+    for op in g.ops:
+        if op.kind != "qmatvec":
+            continue
+        w = op.attrs["W"]
+        if family == "cmsis":
+            shift = 0
+            while (2 * calib[w.name] >> shift) > 32767:
+                shift += 1
+            op.attrs["kernel"] = ("cmsis", 2, 1)
+            op.attrs["shift"] = shift
+        elif family == "smlad":
+            # "smlad-any" is one kernel for every matrix width, with the width passed at run time
+            op.attrs["kernel"] = ("smlad-any" if generic else "smlad", rows if w.rows % rows == 0 else 1, unroll)
+        else:
+            op.attrs["kernel"] = ("plain", 1, 1)

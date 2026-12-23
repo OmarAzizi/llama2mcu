@@ -1,0 +1,37 @@
+# built or generated here
+build/
+__pycache__/
+
+# downloaded; the README says where each comes from
+models/
+third_party/
+
+# local only: environments, backups, firmware builds, raw logs, reference outputs, work in progress
+.venv-train/
+.venv-export/
+backups/
+releases/
+results/
+ref/
+train/
+local.mk
+assets/flash-map/
+
+# local only: test sketches, evaluation and the tools behind them
+sketches/hello/
+sketches/memtest/
+sketches/sparetest/
+sketches/tflm/
+tools/fonts/
+tools/check_trace.py
+tools/sweep_host.c
+tools/memreport.py
+tools/figures.py
+tools/plot_position.py
+tools/gen_blob.py
+tools/gen_spare.py
+tools/flash_blob.sh
+tools/export_step.py
+tools/tflm_pack.py
+tools/tflm_host.cc
+tools/tflm_try.cc
