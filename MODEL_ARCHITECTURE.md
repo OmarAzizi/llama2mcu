@@ -25,8 +25,6 @@ and a SwiGLU feed-forward block. The weights are in
 
 ## From one token to the next
 
-<img src="assets/img/model-1m.svg" width="720" alt="A token goes into the token table (2,048 by 112) and becomes x, 112 numbers. Each of 6 layers runs attention (norm; Wq 112 by 112, Wk and Wv 56 by 112; attention with 8 heads of 14; Wo 112 by 112; add to x) and then feed-forward (norm; W1 and W3 320 by 112; multiplied together; W2 112 by 320; add to x). After a last norm the token table, used again, gives 2,048 scores.">
-
 1. The token table turns the token into 112 numbers, called x.
 2. Each of the 6 layers does two things with x:
    - **Attention** normalises x and makes a query, a key and a value from it. It
@@ -37,6 +35,12 @@ and a SwiGLU feed-forward block. The weights are in
      by W2 and adds the result to x.
 3. A last normalisation and the token table give a score to each of the 2,048
    tokens.
+
+This is one attention head of this model, head 5 of layer 4 counting from 0, with
+its real numbers. To continue the sentence, it puts 89% of its attention on "ball".
+The model's best guess for the next word is then "ball", with 74%:
+
+<img src="assets/img/guess.gif" width="720" alt="The sentence: Lily had a big red ball. One day, she lost her. An arc runs from her back to ball, labeled attention: 89% on ball. The best guesses for the next word are ball 74%, red 12% and yellow 2%, and ball is added to the sentence.">
 
 ## Where the weights are
 

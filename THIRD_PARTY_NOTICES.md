@@ -13,7 +13,10 @@
 - **TinyStories** dataset by Ronen Eldan and Yuanzhi Li, CDLA-Sharing-1.0, https://huggingface.co/datasets/roneneldan/TinyStories
   Short stories written by GPT-3.5 and GPT-4. `models/stories1M.bin` and `models/tok2048.bin` were trained on it.
 - **Rubik** typeface, Copyright 2015 The Rubik Project Authors, SIL Open Font License 1.1, https://github.com/googlefonts/rubik
-  The README pictures are set in it. They contain letter shapes only, not the font.
+- **JetBrains Mono** typeface, Copyright 2020 The JetBrains Mono Project Authors, SIL Open Font License 1.1, https://github.com/JetBrains/JetBrainsMono
+- **Reenie Beanie** typeface, Copyright (c) 2010 Typeco, SIL Open Font License 1.1, https://fonts.google.com/specimen/Reenie+Beanie
+
+  The pictures are set in these three typefaces. They contain letter shapes only, not the fonts.
 
 The MIT license text for each project follows.
 

@@ -59,7 +59,7 @@ slightly faster (82.6 to 83.5 and 63.0 to 63.4 tokens per second).
 Arduino uses only part of the chip's 2 MB of flash. With `--spare` the compiler
 puts the weight tables that do not stay in RAM into the two unused areas.
 
-<img src="assets/img/memory-1m.svg" width="720" alt="Flash, 2 MB: Arduino's loader, then spare area 1 (778 KB) holding 774 KB of weights, then the program slot (786 KB) holding the 374 KB program, then spare area 2 (262 KB) holding 123 KB of weights. RAM, 786 KB: the KV cache 344 KB, the token table 229 KB, buffers 27 KB, and the rest for Arduino and free.">
+<img src="assets/img/flash.gif" width="720" alt="All the weights are 1,134 KB, and a program gets 786 KB. Placed after the program they stick out by 485 KB. So the compiler splits them: 774 KB go to the space reserved for the loader, 123 KB to the space reserved for storage, and 237 KB stay with the program.">
 
 - The generated code holds the address of each of those tables:
   `#define w_wq_0 ((const int8_t *)0x080E3E80u)`

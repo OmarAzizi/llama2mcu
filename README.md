@@ -1,5 +1,9 @@
 # llama2mcu
 
+<p align="center">
+  <img src="assets/img/sketch-dark.svg" width="480" alt="A pen sketch of an LED matrix showing a llama that wags its tail and says: Once upon a time. Wires run down to a chip, the STM32U585, labeled: llama inside.">
+</p>
+
 A compiler for small language models on a microcontroller. It reads a model of
 the Llama architecture and generates the code that runs it on a Cortex-M33. The
 target is the STM32U585 on an Arduino UNO Q: 2 MB of flash, 786 KB of RAM, no
@@ -106,8 +110,10 @@ and [MODEL_1M.md](MODEL_1M.md) how we got it onto the chip.
 
 It turns a model file into code in eight steps: read the model, build the graph,
 quantize, remove repeated work, pick kernels, place the weights, plan memory and
-emit the code. [HOW_IT_WORKS.md](HOW_IT_WORKS.md) explains each step with a
-picture, and the KV cache.
+emit the code. [HOW_IT_WORKS.md](HOW_IT_WORKS.md) explains each step with
+animations, and the KV cache.
+
+<img src="assets/img/pipeline.gif" width="840" alt="The eight steps of the compiler running one after another on stories260K.bin: read the model, build the graph, quantize, remove repeated work, generate the kernels, place the weights, plan the memory, write the C code. gcc then turns the code into firmware.">
 
 ## Try it yourself
 
@@ -206,7 +212,9 @@ python3 -m compiler --model MODEL --tokenizer TOKENIZER --out DIR
   raincandy-u.
 - The TinyStories dataset by Ronen Eldan and Yuanzhi Li
   ([arXiv:2305.07759](https://arxiv.org/abs/2305.07759)).
-- The [Rubik](https://github.com/googlefonts/rubik) typeface by the Rubik
-  Project Authors, used in the pictures.
+- The [Rubik](https://github.com/googlefonts/rubik),
+  [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) and
+  [Reenie Beanie](https://fonts.google.com/specimen/Reenie+Beanie) typefaces,
+  used in the pictures.
 
 Licences are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
