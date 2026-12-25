@@ -3,9 +3,10 @@ build/
 __pycache__/
 
 # downloaded; the README says where each comes from
-# (the 1.1M model made for this project is the exception and is part of the repository)
+# (the models made for this project are the exception and are part of the repository)
 models/*
 !models/stories1M.bin
+!models/stories3M.bin
 !models/tok2048.bin
 third_party/
 

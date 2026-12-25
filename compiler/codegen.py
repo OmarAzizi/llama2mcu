@@ -16,11 +16,58 @@ def kernel_name(cols, kernel):
         return "arm_nn_vec_mat_mult_t_s16"
     if family == "smlad-any":
         return f"mv_smlad_r{r}u{u}_any"
+    if family == "plain4":
+        return f"mv_plain4_b{u}_c{cols}"
+    if family == "smlad4":
+        return f"mv_smlad4_r{r}b{u}_c{cols}"
     return f"mv_plain_c{cols}" if family == "plain" else f"mv_smlad_r{r}u{u}_c{cols}"
+
+
+def emit_kernel4(cols, kernel):
+    """4-bit weights: an integer dot product per block of weights, then the block
+    sums are scaled and added as floats."""
+    family, R, B = kernel
+    sig = (f"__attribute__((noinline)) static void {kernel_name(cols, kernel)}(float *restrict out, "
+           "const uint8_t *restrict w,\n        const uint16_t *restrict scale, "
+           "const int16_t *restrict vq, float from_int, int rows)")
+    blocks, stride = cols // B, cols // 2  # per row: scales, bytes of weights
+    if family == "plain4":
+        return "\n".join([
+            f"{sig} {{",
+            f"    for (int r = 0; r < rows; r++, w += {stride}, scale += {blocks}) {{",
+            "        float sum = 0.0f;",
+            f"        for (int b = 0; b < {blocks}; b++) {{",
+            "            int32_t acc = 0;",
+            f"            for (int j = b * {B}; j < (b + 1) * {B}; j += 8)",
+            "                for (int i = 0; i < 4; i++)",
+            "                    acc += (int8_t)(w[j / 2 + i] << 4) * vq[j + i] "
+            "+ (int8_t)(w[j / 2 + i] & 0xF0) * vq[j + 4 + i];",
+            "            sum += (float)acc * (float)((const scale_t *)scale)[b];",
+            "        }",
+            "        SUM_DONE(out[r], sum, from_int);",
+            "    }", "}", ""])
+    rows = range(R)
+    step = ("uint32_t v02 = *vp++, v13 = *vp++, v46 = *vp++, v57 = *vp++"
+            + "".join(f", x{i} = *w{i}++" for i in rows) + "; "
+            + " ".join(f"c{i} = dot4(x{i}, v02, v13, v46, v57, c{i});" for i in rows))
+    c = [f"{sig} {{", f"    for (int r = 0; r < rows; r += {R}, w += {R * stride}, scale += {R * blocks}) {{",
+         "        const word_t *vp = (const word_t *)vq" +
+         "".join(f", *w{i} = (const word_t *)(w + {i * stride})" for i in rows) + ";",
+         "        const scale_t *s = (const scale_t *)scale;",
+         "        float " + ", ".join(f"a{i} = 0.0f" for i in rows) + ";",
+         f"        for (int b = 0; b < {blocks}; b++) {{",
+         "            int32_t " + ", ".join(f"c{i} = 0" for i in rows) + ";"]
+    c += [f"            {{ {step} }}"] * (B // 8)
+    c += [f"            a{i} += (float)c{i} * (float)s[{i * blocks} + b];" for i in rows]
+    c.append("        }")
+    c += [f"        SUM_DONE(out[r + {i}], a{i}, from_int);" for i in rows]
+    return "\n".join(c + ["    }", "}", ""])
 
 
 def emit_kernel(cols, kernel):
     family, R, U = kernel
+    if family.endswith("4"):
+        return emit_kernel4(cols, kernel)
     sig = (f"__attribute__((noinline)) static void {kernel_name(cols, kernel)}(float *restrict out, "
            "const int8_t *restrict w,\n        const float *restrict scale, "
            "const int16_t *restrict vq, float from_int, int rows)")
@@ -76,6 +123,9 @@ def emit_forward(g, kv):
         ctype = "float" if kv == "f32" else "kv_t"
         c.append(f"    {ctype} *krow{l} = key_cache + ((size_t){l} * LLAMA_CTX + pos) * KV_DIM, "
                  f"*vrow{l} = value_cache + ((size_t){l} * LLAMA_CTX + pos) * KV_DIM;")
+        if kv == "int8":
+            at = f"((size_t){l} * LLAMA_CTX + pos) * MODEL_N_KV_HEADS"
+            c.append(f"    float *kscale{l} = key_scale + {at}, *vscale{l} = value_scale + {at};")
     c.append("    PROF_START();")
     for op in g.ops:
         o = op.outs[0] if op.outs else None
@@ -83,8 +133,12 @@ def emit_forward(g, kv):
         k = op.kind
         if k == "embed":
             t = op.attrs["table"]
-            c.append(f"    {{ const int8_t *e = w_{t.cname} + (size_t)token * {o.n}; float s = s_{t.cname}[token];")
-            c.append(f"      for (int i = 0; i < {o.n}; i++) ({o.buffer})[i] = (float)e[i] * s; }}")
+            if t.bits == 4:
+                c.append(f"    embed4({o.buffer}, w_{t.cname} + (size_t)token * {o.n // 2}, "
+                         f"s_{t.cname} + (size_t)token * {o.n // t.block}, {o.n}, {t.block});")
+            else:
+                c.append(f"    {{ const int8_t *e = w_{t.cname} + (size_t)token * {o.n}; float s = s_{t.cname}[token];")
+                c.append(f"      for (int i = 0; i < {o.n}; i++) ({o.buffer})[i] = (float)e[i] * s; }}")
         elif k == "rmsnorm":
             name, off = op.attrs["gain"]
             c.append(f"    rmsnorm({o.buffer}, {i0.buffer}, {name} + {off}, {o.n});")
@@ -110,15 +164,20 @@ def emit_forward(g, kv):
             c.append(f"    rope({o.buffer}, {o.n}, rc, rs);")
         elif k == "kv_store":
             l = op.attrs["layer"]
-            for v, row in zip(op.ins, (f"krow{l}", f"vrow{l}")):
-                if kv == "fp16":
+            for v, row, scale in zip(op.ins, (f"krow{l}", f"vrow{l}"), (f"kscale{l}", f"vscale{l}")):
+                if kv == "int8":
+                    c.append(f"    kv_pack({row}, {scale}, {v.buffer}, {v.n});")
+                elif kv == "fp16":
                     c.append(f"    kv_narrow({row}, {v.buffer}, {v.n});")
                 elif v.buffer != row:
                     c.append(f"    memcpy({row}, {v.buffer}, {v.n} * sizeof(float));")
         elif k == "attention":
             l = op.attrs["layer"]
-            c.append(f"    attention({o.buffer}, {i0.buffer}, key_cache + (size_t){l} * LLAMA_CTX * KV_DIM, "
-                     f"value_cache + (size_t){l} * LLAMA_CTX * KV_DIM, pos);")
+            keys, values = (f"{m} + (size_t){l} * LLAMA_CTX * KV_DIM" for m in ("key_cache", "value_cache"))
+            if kv == "int8":  # each cache is followed by its scales
+                keys, values = (f"{rows}, {m} + (size_t){l} * LLAMA_CTX * MODEL_N_KV_HEADS"
+                                for rows, m in ((keys, "key_scale"), (values, "value_scale")))
+            c.append(f"    attention({o.buffer}, {i0.buffer}, {keys}, {values}, pos);")
             c.append("    PROF_SKIP();")
         elif k == "add":
             a, b = op.ins
@@ -144,7 +203,8 @@ def write_spare(tensors, out_dir):
         data = bytearray()
         for x in sorted((x for x in tensors if x.spare and x.spare[0] == r), key=lambda x: x.spare[1]):
             assert len(data) == x.spare[1]
-            data += x.q.tobytes() + x.scale.astype("<f4").tobytes()
+            scale = x.scale.astype("<f2" if x.bits == 4 else "<f4").tobytes()
+            data += x.q.tobytes() + scale + bytes(-len(scale) % 4)
         if not data:
             continue
         # the loader plays a boot animation from 0x080D0000 if the word there is 0xBA
@@ -199,19 +259,24 @@ def emit(g, t, plan, out_dir, report, family):
                            ("head_size", "HEAD_SIZE"), ("kv_dim", "KV_DIM")):
             f.write(f"#define MODEL_{macro} {cfg[key]}\n")
         f.write(f"#define MODEL_ROPE_LEN {plan['ctx'] if cfg['has_rope_tables'] else cfg['seq_len']}\n")
-        f.write(f"#define MODEL_RMS_EPS {cfg['rms_eps']!r}f\n#define MODEL_WEIGHT_Q8 1\n")
+        bits = tensors[0].bits
+        f.write(f"#define MODEL_RMS_EPS {cfg['rms_eps']!r}f\n#define MODEL_WEIGHT_Q{bits} 1\n")
         if plan["kv"] == "fp16":
             f.write("#define MODEL_KV_FP16 1\n")
-        f.write(f'#define MODEL_WEIGHT_FORMAT "q8/compiled-{family}"\n#define MODEL_COMPILED 1\n')
+        elif plan["kv"] == "int8":
+            f.write("#define MODEL_KV_INT8 1\n")
+        f.write(f'#define MODEL_WEIGHT_FORMAT "q{bits}/compiled-{family}"\n#define MODEL_COMPILED 1\n')
         f.write(f"#define MODEL_N_TENSORS {len(tensors)}\n\n")
         f.write("#ifdef __cplusplus\nextern \"C\" {\n#endif\n")
         for x in tensors:
+            wtype, stype = ("uint8_t", "uint16_t") if x.bits == 4 else ("int8_t", "float")
             if x.spare:
                 at = SPARE_REGIONS[x.spare[0]][0] + x.spare[1]
-                f.write(f"#define w_{x.cname} ((const int8_t *)0x{at:08X}u)\n"
-                        f"#define s_{x.cname} ((const float *)0x{at + x.q.size:08X}u)\n")
+                f.write(f"#define w_{x.cname} ((const {wtype} *)0x{at:08X}u)\n"
+                        f"#define s_{x.cname} ((const {stype} *)0x{at + x.q.size:08X}u)\n")
             else:
-                f.write(f"extern const int8_t w_{x.cname}[{x.q.size}];\nextern const float s_{x.cname}[{x.rows}];\n")
+                f.write(f"extern const {wtype} w_{x.cname}[{x.q.size}];\n"
+                        f"extern const {stype} s_{x.cname}[{x.scale.size}];\n")
         for name in ("rms_att", "rms_ffn", "rms_final"):
             f.write(f"extern const float w_{name}[{t[name].size}];\n")
         if cfg["has_rope_tables"]:
@@ -236,8 +301,11 @@ def emit(g, t, plan, out_dir, report, family):
             if x.spare:
                 continue
             f.write("IN_RAM\n" if x.in_ram else "IN_FLASH\n")
-            write_array(f, "int8_t", f"w_{x.cname}", [str(v) for v in x.q.ravel()], 32)
-            write_array(f, "float", f"s_{x.cname}", f32_literals(x.scale))
+            write_array(f, "uint8_t" if x.bits == 4 else "int8_t", f"w_{x.cname}", [str(v) for v in x.q.ravel()], 32)
+            if x.bits == 4:  # float16 bit patterns
+                write_array(f, "uint16_t", f"s_{x.cname}", [str(v) for v in x.scale.view(np.uint16).ravel()], 16)
+            else:
+                write_array(f, "float", f"s_{x.cname}", f32_literals(x.scale))
         for name in ("rms_att", "rms_ffn", "rms_final"):
             write_array(f, "float", f"w_{name}", f32_literals(t[name]))
         if cfg["has_rope_tables"]:

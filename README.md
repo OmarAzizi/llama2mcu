@@ -7,17 +7,17 @@
 A compiler for small language models on a microcontroller. It reads a model of
 the Llama architecture and generates the code that runs it on a Cortex-M33. The
 target is the STM32U585 on an Arduino UNO Q: 2 MB of flash, 786 KB of RAM, no
-external memory. The largest model run so far has 1.1 million parameters.
+external memory. The largest model run so far has 2.8 million parameters.
 
 ```
 model file  ->  compiler  ->  generated code and weights  ->  firmware
 ```
 
 The demo firmware writes children's stories on the board's LED matrix. Its
-output over Serial, from the 1.1 million parameter model we trained:
+output over Serial, from the 2.8 million parameter model we trained:
 
 ```
-[85 tokens, 31.60 tok/s] ONCE UPON A TIME, THERE WAS A LITTLE GIRL NAMED LILY. SHE HAD A YELLOW BOW IN HER HAIR AND BIG. ONE DAY, LILY WENT OUTSIDE TO PLAY IN THE GARDEN. SHE SAW A LITTLE BIRDIE SITTING ON A TREE BRANCH AND WANTED TO PLAY WITH IT.  LILY SAID, "HELLO LITTLE BIRDIE, DO YOU WANT TO PLAY WITH ME? I WANT TO KEEP MY BOW AND TWIG."
+[67 tokens, 12.86 tok/s] ONCE UPON A TIME, IN A SMALL TOWN, THERE WAS A LITTLE GIRL NAMED MIA. SHE LOVED TO PLAY WITH HER FRIENDS IN THE PARK. ONE DAY, MIA AND HER FRIENDS WERE PLAYING A BIG GAME CALLED "GUESS." MIA WAS VERY GOOD AT THIS GAME, AND SHE KNEW THAT HERSELF WOULD GET ONE JUST LIKE THEM.
 ```
 
 ## Benchmarks
@@ -30,8 +30,8 @@ TensorFlow Lite Micro one, which is explained under the tables.
 
 ### Speed
 
-Four of the engines run the same int8 weights and differ only in the kernel,
-which is the code for the matrix-vector product:
+Four of the engines run the same weights and differ only in the kernel, which is
+the code for the matrix-vector product:
 
 - **Plain loop:** a simple loop with no tuning.
 - **Arm CMSIS-NN:** Arm's library kernel, the third-party one.
@@ -43,8 +43,9 @@ The fifth is a complete outside runtime:
 - **TensorFlow Lite Micro:** Google's runtime for microcontrollers, with Arm's
   CMSIS-NN kernels, running the same model exported as a TensorFlow Lite graph.
 
-The 1.1M model uses a float16 KV cache, which the hand-written engine does not
-support; the other two models use float32.
+stories260K and TinyStories-656K use int8 weights and a float32 KV cache. Of the
+two models we trained, the 1.1M uses int8 weights and a float16 cache, and the
+2.8M 4-bit weights and an int8 cache. The hand-written engine runs neither.
 
 <img src="assets/img/speed-three-models.svg" width="840" alt="Bar chart of tokens per second on the STM32U585. stories260K: TensorFlow Lite Micro 13.2, plain loop 46.1, Arm CMSIS-NN 64.4, our hand-written engine 75.5, llama2mcu 82.6. TinyStories-656K: TensorFlow Lite Micro does not fit in flash, plain loop 23.3, Arm CMSIS-NN 44.1, llama2mcu 63.0. Our 1.1M model: TensorFlow Lite Micro not tried, plain loop 12.7, Arm CMSIS-NN 22.7, llama2mcu 31.0.">
 
@@ -76,35 +77,47 @@ support; the other two models use float32.
 | Arm CMSIS-NN (third party) | 22.7 | 1.79x |
 | **llama2mcu (this compiler)** | **31.0** | **2.44x** |
 
+**Our 2.8M model** (dim 192, 6 layers, 8 heads, vocabulary 2048), 500 tokens:
+
+| Engine | Tokens per second | Relative |
+|---|---|---|
+| TensorFlow Lite Micro (third party) | not tried | |
+| Plain loop (untuned) | 6.3 | 1.00x |
+| Arm CMSIS-NN (third party) | cannot run these weights | |
+| **llama2mcu (this compiler)** | **11.9** | **1.88x** |
+
 llama2mcu is 28% faster than Arm's CMSIS-NN kernel on stories260K, 43% faster on
 TinyStories-656K and 36% faster on the 1.1M model. On stories260K it is also 9%
 faster than our hand-written engine and about six times faster than TensorFlow
-Lite Micro.
+Lite Micro. CMSIS-NN's 4-bit kernel cannot use the 2.8M model's weights;
+[MODEL_3M.md](MODEL_3M.md#against-cmsis-nn) compares their speed anyway.
 
 **The TensorFlow Lite Micro row is not like-for-like.** Its fixed-shape graph
 attends over all 256 positions every time and uses int8 where the others use
 int16. Its output also goes wrong after a few tokens, because one operation
 rounds differently from desktop TensorFlow Lite.
 
-## A bigger model
+## Bigger models
 
-We trained a 1.1M parameter model of our own. To fit it, the compiler stores the
-KV cache in half precision and puts part of the weights in flash that Arduino
-leaves unused.
+We trained two models of our own. To fit them, the compiler stores the KV cache
+in fewer bytes and puts part of the weights in flash that Arduino leaves unused.
+The 2.8M model also needs 4-bit weights.
 
 | Model | Loss per character | Tokens per second |
 |---|---|---|
 | stories260K | 0.570 | 82.6 |
 | TinyStories-656K | 0.666 | 63.0 |
 | **1.1M, trained here** | **0.367** | **31.0** |
+| **2.8M, trained here** | **0.336** | **11.9** |
 
-The loss is on 300 stories the 1.1M model never trained on; lower is better.
+The loss is on 300 stories the models never trained on; lower is better.
 
-The model is included in [models/](models/). It was trained on
+Both models are included in [models/](models/). They were trained on
 [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories), short
 stories written by GPT-3.5 and GPT-4.
-[MODEL_ARCHITECTURE.md](MODEL_ARCHITECTURE.md) describes its layers and sizes,
-and [MODEL_1M.md](MODEL_1M.md) how we got it onto the chip.
+[MODEL_ARCHITECTURE.md](MODEL_ARCHITECTURE.md) describes their layers and sizes,
+and [MODEL_1M.md](MODEL_1M.md) and [MODEL_3M.md](MODEL_3M.md) how we got them
+onto the chip.
 
 ## How the compiler works
 
@@ -127,8 +140,8 @@ arduino-cli core install arduino:zephyr@1.1.0
 arduino-cli lib install ArduinoGraphics
 ```
 
-**1. Get a model.** The 1.1M model is already in `models/`. For stories260K
-(1 MB), which the next two steps use:
+**1. Get a model.** The two models we trained are already in `models/`. For
+stories260K (1 MB), which the next two steps use:
 
 ```sh
 mkdir -p models
@@ -185,13 +198,17 @@ make flash-bench ENGINE=gen MODEL=656K RAMKB=220
 
 Replace `flash-bench` with `check` to run any of these on the laptop instead.
 
-The 1.1M model, which comes with the repository:
+The two models that come with the repository:
 
 ```sh
-make flash-demo ENGINE=gen MODEL=1M RAMKB=200    # stories on the LED matrix
-make ref ENGINE=gen MODEL=1M                     # once, before checking or benchmarking
-make flash-bench ENGINE=gen MODEL=1M
+make flash-demo ENGINE=gen MODEL=3M              # the 2.8M model on the LED matrix
+make flash-demo ENGINE=gen MODEL=1M RAMKB=200    # the 1.1M model
+make ref ENGINE=gen MODEL=3M                     # once per model, before checking or benchmarking
+make flash-bench ENGINE=gen MODEL=3M             # or MODEL=1M
 ```
+
+Add `KERNEL=plain` to `flash-bench` for the plain-loop row of either model, or
+`KERNEL=cmsis` for the CMSIS-NN row of the 1.1M model.
 
 **5. Compile another model.** Any llama2.c checkpoint or Hugging Face Llama
 model that fits the chip:
@@ -199,6 +216,9 @@ model that fits the chip:
 ```sh
 python3 -m compiler --model MODEL --tokenizer TOKENIZER --out DIR
 ```
+
+`--weight-bits 4` and `--kv int8` or `fp16` make larger models fit;
+`python3 -m compiler --help` lists all the options.
 
 ## Credits
 

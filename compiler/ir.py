@@ -24,8 +24,10 @@ import numpy as np
 class Tensor:
     name: str
     data: np.ndarray           # float32 [rows, cols]
-    q: np.ndarray = None       # int8 [rows, cols]
-    scale: np.ndarray = None   # float32 [rows]
+    q: np.ndarray = None       # int8 [rows, cols]; 4-bit: uint8 [rows, cols / 2]
+    scale: np.ndarray = None   # float32 [rows]; 4-bit: float16 [rows, cols / block]
+    bits: int = 8              # bits per weight
+    block: int = 0             # 4-bit: how many weights share a scale
     in_ram: bool = False
     spare: tuple = None        # (region, offset) when the weights live in spare flash
 
@@ -42,7 +44,7 @@ class Tensor:
         return self.name.replace(".", "_")
 
     def flash_bytes(self):
-        return self.q.size + self.scale.size * 4
+        return self.q.size + (self.scale.nbytes + 3 & ~3)
 
 
 @dataclass(eq=False)

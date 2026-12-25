@@ -4,7 +4,8 @@
 
 We trained a model of the Llama architecture with 1.1 million parameters on
 TinyStories and run it on the STM32U585, with no external memory. It writes
-better stories than the two smaller models, at 31 tokens per second.
+better stories than the two smaller models, at 31 tokens per second. The
+[2.8M model](MODEL_3M.md) goes further.
 
 The model is part of this repository:
 [models/stories1M.bin](models/stories1M.bin) (4.4 MB) with its tokenizer,
@@ -141,4 +142,5 @@ model's trained weights to 4 bits, tested on the laptop, costs too much:
 | all but the token table | 0.449 | 665 KB |
 | all | 0.476 | 550 KB |
 
-The next thing to try is finer scales, or training with the rounding included.
+Both finer scales and training with the rounding included went into the
+[2.8M model](MODEL_3M.md).

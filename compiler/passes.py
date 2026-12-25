@@ -19,18 +19,44 @@ def quantize_tensor(t):
     t.scale = scale.ravel()
 
 
-def quantize(g):
-    """Lower each matvec to quantize (int16 activations) + qmatvec (int8 weights)."""
+def quantize4_tensor(t, block):
+    """4-bit weights with one float16 scale per `block` weights of a row. Eight
+    weights take four bytes: byte i holds weight i in its low half and weight
+    i + 4 in its high half."""
+    rows, cols = t.data.shape
+    if cols % block or block % 8:
+        raise SystemExit(f"{t.name}: {cols} columns do not split into blocks of {block} (a multiple of 8)")
+    a = t.data.astype(np.float64).reshape(rows, cols // block, block)
+    peak = np.abs(a).max(axis=2)
+    # the kernels read each weight as 16 times its 4-bit value, so a scale is a 16th of the step
+    scale = np.where(peak > 0, peak / (7 * 16), 1.0).astype(np.float16)
+    q = np.clip(np.rint(a / (16 * scale.astype(np.float64))[..., None]), -7, 7).astype(np.int8)
+    half = q.reshape(rows, cols // 8, 8).astype(np.uint8) & 15
+    t.q = (half[..., :4] | half[..., 4:] << 4).reshape(rows, cols // 2)
+    t.scale = scale
+    t.bits, t.block = 4, block
+
+
+def quantize(g, bits=8, block=32):
+    """Lower each matvec to quantize (int16 activations) + qmatvec (int8 or
+    4-bit weights)."""
+    def weights(t):
+        if t.q is not None:
+            return
+        if bits == 4:
+            quantize4_tensor(t, block)
+        else:
+            quantize_tensor(t)
+
     ops = []
     for op in g.ops:
-        if op.kind == "embed" and op.attrs["table"].q is None:
-            quantize_tensor(op.attrs["table"])
+        if op.kind == "embed":
+            weights(op.attrs["table"])
         if op.kind != "matvec":
             ops.append(op)
             continue
         w = op.attrs["W"]
-        if w.q is None:
-            quantize_tensor(w)
+        weights(w)
         xq = g.value("z", "q16", op.ins[0].n)
         qz = Op("quantize", [op.ins[0]], [xq])
         xq.producer = qz
@@ -136,7 +162,7 @@ def place_spare(g, regions=SPARE_REGIONS):
     for t in sorted(g.tensors.values(), key=lambda t: -t.q.size):
         if t.in_ram:
             continue
-        need = t.q.size + 4 * t.scale.size  # q.size is a multiple of 4
+        need = t.flash_bytes()  # q.size is a multiple of 4
         for r, (start, end) in enumerate(regions):
             if used[r] + need <= end - start:
                 t.spare = (r, used[r])
@@ -154,7 +180,10 @@ def select_kernels(g, family, rows, unroll, calib=None, generic=False):
         if op.kind != "qmatvec":
             continue
         w = op.attrs["W"]
-        if family == "cmsis":
+        if w.bits == 4:  # the third field is the block size
+            op.attrs["kernel"] = (("plain4", 1, w.block) if family == "plain"
+                                  else ("smlad4", rows if w.rows % rows == 0 else 1, w.block))
+        elif family == "cmsis":
             shift = 0
             while (2 * calib[w.name] >> shift) > 32767:
                 shift += 1

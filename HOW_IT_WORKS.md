@@ -47,6 +47,10 @@ real numbers for stories260K, except where they show a small example.
    The weights of stories260K shrink from 1,037 KB to 273 KB. Everything other
    than these multiplications stays in decimals.
 
+   With `--weight-bits 4` a weight is instead a number from -7 to 7, two to a
+   byte, with a scale for every 32 weights of a row. The inputs are handled the
+   same way. The [2.8M model](MODEL_3M.md) needs this to fit.
+
    <img src="assets/img/quantize.gif" width="720" alt="Four weights, -0.04, -0.08, 0.28 and 0.17, 4 bytes each, drop through a line marked divide by 0.0022, then round. They come out as -18, -36, 127 and 77, 1 byte each: four numbers in the space of one. The whole model shrinks from 1,037 KB to 273 KB.">
 
 4. **Remove repeated work.** After step 3, every multiplication first quantizes
@@ -72,6 +76,8 @@ real numbers for stories260K, except where they show a small example.
    - `cmsis`, the routine from Arm's library
      (`arm_nn_vec_mat_mult_t_s16`).
 
+   For 4-bit weights, `smlad` and `plain` have versions of their own.
+
    On stories260K the board writes 46.1 tokens per second with `plain`, 64.4 with
    `cmsis` and 82.6 with `smlad`.
 
@@ -93,7 +99,7 @@ real numbers for stories260K, except where they show a small example.
 
    A larger model may not fit in the program's flash at all. With `--spare` the
    compiler puts the tables that are not in RAM into flash that Arduino leaves
-   unused, as the [1.1M model](MODEL_1M.md) does.
+   unused, as the [1.1M](MODEL_1M.md) and [2.8M](MODEL_3M.md) models do.
 
    <img src="assets/img/place.gif" width="720" alt="All 36 tables sit in flash, in the order the model uses them. The biggest are copied to RAM one by one until the next one has no room. 235 KB are in RAM and 25 KB stay in flash.">
 
@@ -159,3 +165,6 @@ With `--kv fp16` the cache is stored in half precision, 164 KB. Each key and val
 is then computed first and converted as it is stored, and attention converts
 them back as it reads. On stories260K and TinyStories-656K the output is the
 same. The [1.1M model](MODEL_1M.md) needs this to fit.
+
+With `--kv int8` each cached number takes 1 byte, with a scale for each head.
+The [2.8M model](MODEL_3M.md) needs this.

@@ -2,7 +2,7 @@
 
 - **llama2.c** by Andrej Karpathy, MIT license, https://github.com/karpathy/llama2.c
   `baseline/llama.c`, `runtime/text.c` and `compiler/runtime.inc.c` are derived from its `run.c`;
-  `tools/ref_dump.c` includes it. The 1.1M model in `models/` was trained with its training code.
+  `tools/ref_dump.c` includes it. The two models in `models/` were trained with its training code.
 - **EmbedLlama** by Andreas Schuh, MIT license, https://github.com/schuhandreas/embedllama-stm32h7a3
   Guide for the microcontroller port (weights read from flash, precomputed RoPE tables).
 - **CMSIS-NN** by Arm, Apache-2.0 license, https://github.com/ARM-software/CMSIS-NN
@@ -11,7 +11,8 @@
 - **stories260K** model and tokenizer by Andrej Karpathy, MIT license, https://huggingface.co/karpathy/tinyllamas
 - **TinyStories-656K** model by raincandy-u, Apache-2.0 license, https://huggingface.co/raincandy-u/TinyStories-656K
 - **TinyStories** dataset by Ronen Eldan and Yuanzhi Li, CDLA-Sharing-1.0, https://huggingface.co/datasets/roneneldan/TinyStories
-  Short stories written by GPT-3.5 and GPT-4. `models/stories1M.bin` and `models/tok2048.bin` were trained on it.
+  Short stories written by GPT-3.5 and GPT-4. `models/stories1M.bin`, `models/stories3M.bin` and
+  `models/tok2048.bin` were trained on it.
 - **Rubik** typeface, Copyright 2015 The Rubik Project Authors, SIL Open Font License 1.1, https://github.com/googlefonts/rubik
 - **JetBrains Mono** typeface, Copyright 2020 The JetBrains Mono Project Authors, SIL Open Font License 1.1, https://github.com/JetBrains/JetBrainsMono
 - **Reenie Beanie** typeface, Copyright (c) 2010 Typeco, SIL Open Font License 1.1, https://fonts.google.com/specimen/Reenie+Beanie

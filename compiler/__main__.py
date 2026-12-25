@@ -24,21 +24,28 @@ def main():
     ap.add_argument("--no-cse", action="store_true", help="keep repeated quantization")
     ap.add_argument("--generic-kernel", action="store_true",
                     help="smlad: one kernel for all matrix widths, instead of one per width")
-    ap.add_argument("--kv", choices=("f32", "fp16"), default="f32", help="number format of the KV cache")
+    ap.add_argument("--kv", choices=("f32", "fp16", "int8"), default="f32", help="number format of the KV cache")
+    ap.add_argument("--weight-bits", type=int, choices=(8, 4), default=8, help="bits per weight in the matrices")
+    ap.add_argument("--block", type=int, default=32, help="4-bit weights: how many weights of a row share a scale")
     ap.add_argument("--ram-weights-kb", type=float, default=0, help="KB of weights to copy to RAM")
     ap.add_argument("--spare", action="store_true", help="put weights that do not stay in RAM into spare flash")
     ap.add_argument("--dump-ir", action="store_true")
     a = ap.parse_args()
 
     cfg, t = load_model(a.model)
+    if a.weight_bits == 4 and (a.kernel == "cmsis" or a.generic_kernel):
+        ap.error("--weight-bits 4 works with --kernel smlad or plain")
+    if a.kv == "int8" and cfg["head_size"] % 4:
+        ap.error(f"--kv int8 needs a head size that is a multiple of 4, not {cfg['head_size']}")
     g = build_llama(cfg, t)
     report = [f"model {a.model}: " + ", ".join(f"{k}={cfg[k]}" for k in ("dim", "hidden_dim", "n_layers",
               "n_heads", "n_kv_heads", "vocab_size")), f"graph: {len(g.ops)} operations"]
 
-    passes.quantize(g)
+    passes.quantize(g, a.weight_bits, a.block)
     n_q = sum(op.kind == "quantize" for op in g.ops)
     removed = 0 if a.no_cse else passes.cse(g)
-    report.append(f"quantize: int8 weights, int16 activations; {n_q} vector quantizations, "
+    weights = "int8 weights" if a.weight_bits == 8 else f"4-bit weights with a scale per {a.block}"
+    report.append(f"quantize: {weights}, int16 activations; {n_q} vector quantizations, "
                   f"{removed} removed as repeats" + (" (cse off)" if a.no_cse else ""))
     calib = None
     if a.kernel == "cmsis":
@@ -55,13 +62,17 @@ def main():
     spare = passes.place_spare(g) if a.spare else []
     plan = passes.plan_memory(g, a.kv)
     plan["ctx"] = a.ctx
-    kv = 2 * cfg["n_layers"] * a.ctx * cfg["kv_dim"] * (4 if a.kv == "f32" else 2)
+    if a.kv == "int8":  # with a float scale per key/value head
+        kv = 2 * cfg["n_layers"] * a.ctx * (cfg["kv_dim"] + 4 * cfg["n_kv_heads"])
+    else:
+        kv = 2 * cfg["n_layers"] * a.ctx * cfg["kv_dim"] * (4 if a.kv == "f32" else 2)
     flash = sum(x.flash_bytes() for x in g.tensors.values())
+    kv_type = {"f32": "float32", "fp16": "float16", "int8": "int8"}[a.kv]
     report.append(f"RAM plan: {plan['f32_floats']} floats + {plan['q16_ints']} int16 = {plan['bytes']} bytes "
-                  f"of buffers; KV cache {kv} bytes ({'float32' if a.kv == 'f32' else 'float16'}, context {a.ctx}); "
+                  f"of buffers; KV cache {kv} bytes ({kv_type}, context {a.ctx}); "
                   f"weights in RAM {placed} bytes")
     report.append(f"flash: {flash} bytes of weights and scales, "
-                  f"{sum(x.q.size for x in g.tensors.values())} parameters in matrices")
+                  f"{sum(x.data.size for x in g.tensors.values())} parameters in matrices")
     if a.spare:
         left = sum(x.flash_bytes() for x in g.tensors.values() if not x.spare and not x.in_ram)
         report.append(f"spare flash: {sum(spare)} bytes ({', '.join(str(n) for n in spare)} per region); "
