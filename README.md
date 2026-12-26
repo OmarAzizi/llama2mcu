@@ -4,6 +4,8 @@
   <img src="assets/img/sketch-dark.svg" width="480" alt="A pen sketch of an LED matrix showing a llama that wags its tail and says: Once upon a time. Wires run down to a chip, the STM32U585, labeled: llama inside.">
 </p>
 
+https://omarazizi.github.io/llama2mcu/
+
 A compiler for small language models on a microcontroller. It reads a model of
 the Llama architecture and generates the code that runs it on a Cortex-M33. The
 target is the STM32U585 on an Arduino UNO Q: 2 MB of flash, 786 KB of RAM, no
